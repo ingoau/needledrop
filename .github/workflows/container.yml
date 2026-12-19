@@ -1,0 +1,92 @@
+# On every branch push: build the image, smoke-test it, and push it to ghcr.io/<owner>/<repo>.
+# Tags: the branch name (sanitised, e.g. t3-foo for t3/foo), sha-<short sha>, and `edge` for main.
+# linux/amd64 only: fre:ac ships as an x86_64 AppImage.
+name: Container
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Image (linux/amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Names
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=sha
+            type=edge,branch=main
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: needledrop:ci
+          cache-from: type=gha,scope=container-amd64
+          cache-to: type=gha,mode=max,scope=container-amd64
+      # Every tool the app shells out to, the beets plugins it configures, and the app itself.
+      - name: Smoke test
+        run: |
+          set -eu
+          docker run --rm -e BEETSDIR=/tmp/beets needledrop:ci sh -euc '
+            freaccmd --help=flac | grep -q "FLAC Audio Encoder"
+            ffmpeg -version >/dev/null
+            ffprobe -version >/dev/null
+            fpcalc -version
+            mkdir -p /tmp/beets
+            printf "plugins: musicbrainz chroma spotify filetote importreplace searchfix\npluginpath: [/opt/needledrop/beets/beetsplug]\n" > /tmp/beets/config.yaml
+            /opt/beets/bin/beet version
+            /opt/beets/bin/beet version | grep -q "plugins: chroma, filetote, importreplace, musicbrainz, searchfix, spotify"
+            python -c "import app.main, app.rip"
+          '
+          # The web app starts (database, default beets config, inbox) without wrapper-v2.
+          docker run -d --name needledrop-ci -p 8080:8080 -e MUSIC_DIR=/tmp/music needledrop:ci
+          trap 'docker logs needledrop-ci; docker rm -f needledrop-ci >/dev/null' EXIT
+          for _ in $(seq 1 30); do curl -fsS -m 10 -o /dev/null http://localhost:8080/ && break; sleep 1; done || true
+          curl -fsS -m 60 http://localhost:8080/api/status | jq -e '.inbox_dir == "/tmp/music/inbox"'
+          curl -fsS http://localhost:8080/ | grep -qi needledrop
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=container-amd64
+          provenance: true
+          sbom: true
+      - name: Summary
+        run: |
+          {
+            echo '### Pushed'
+            jq -r '.tags[] | "- `" + . + "`"' <<< "$DOCKER_METADATA_OUTPUT_JSON"
+            echo
+            echo 'Digest: `${{ steps.push.outputs.digest }}`'
+          } >> "$GITHUB_STEP_SUMMARY"

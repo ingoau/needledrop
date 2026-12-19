@@ -39,6 +39,10 @@ mkdir -p data music beets   # before the first start, so they're yours and not r
 docker compose up -d --build
 ```
 
+Or skip the build: every push to `main` publishes
+`ghcr.io/ingoau/needledrop:edge` (and `:sha-<commit>`), linux/amd64 only.
+Put `image: ghcr.io/ingoau/needledrop:edge` in place of `build: .`.
+
 Open http://localhost:8080. Under `MUSIC_PATH` Needledrop uses:
 
 | Folder | |
