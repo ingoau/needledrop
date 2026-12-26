@@ -1,16 +1,16 @@
 # Pinned so the bundled plugins (searchfix, needledrop_beets) are tested
 # against a known beets. Keep beets on the host at the same version if it
 # shares library.db with the container.
-beets==2.14.1
+beets==2.15.0
 pyacoustid==1.3.1
-beets-filetote==1.3.7
+beets-filetote==1.4.0
 beets-importreplace @ git+https://github.com/edgars-supe/beets-importreplace.git@2069316c288719bd5f814d7dee6f02a2ad480b86
-mediafile==0.17.0
+mediafile==0.18.0
 confuse==2.3.1
 requests==2.34.2
 requests-ratelimiter==0.10.0
 # Transitive (via requests); pinned to fixed versions: certifi < 2026.10.18
 # ships compromised emSign roots (GHSA-6q48-6c7w-9gw2), idna < 3.15 has
 # GHSA-65pc-fj4g-8rjx.
-certifi==2026.10.23
-idna==3.20
+certifi==2026.11.20
+idna==3.22

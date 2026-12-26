@@ -1,9 +1,9 @@
-FROM python:3.13-slim-trixie
+FROM python:3.15-slim-trixie
 
 ARG FREAC_VERSION=1.1.7
 ARG FREAC_SHA256=
 # The pip that ships with the base image vendors an old urllib3 and msgpack.
-ARG PIP_VERSION=26.3
+ARG PIP_VERSION=26.3.1
 
 # ffmpeg/ffprobe for transcoding, fpcalc for beets' chroma plugin, and the
 # GTK/codec runtime fre:ac's command line tool links against (even headless).
