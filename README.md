@@ -107,8 +107,67 @@ Supported: apple-music-to-flac's `download-history.sqlite3` and gamdl's
 | `PUID` / `PGID` | `1000` | owner of your music files |
 | `PORT` / `BIND_ADDRESS` | `8080` / `127.0.0.1` | |
 | `LOG_RETENTION_DAYS` | `30` | |
+| `NEEDLEDROP_MCP_TOKEN` | unset | enables full access through MCP |
 
 Behind a reverse proxy, see `compose.override.example.yaml`.
+
+## MCP
+
+Needledrop serves Streamable HTTP at `/mcp` when a token is set. **Anyone with
+the token can use every tool**, including replacing files, discarding downloads,
+and changing library metadata and history. Only share it with trusted clients.
+If you used a token with an earlier read-only build, rotate it before upgrading.
+
+| Area | Tools |
+| --- | --- |
+| Catalog | `search_catalog`, `get_artist`, `get_album`, `get_playlist` |
+| Downloads | `download`, `list_downloads`, `get_download`, `retry_download`, `cancel_download`, `release_download`, `discard_download`, `clear_finished_downloads` |
+| Inbox | `list_inbox`, `get_inbox_item`, `accept_match`, `import_as_is`, `search_match`, `retag`, `change_grouping`, `check_missing_tracks`, `redownload`, `archive_item`, `archive_duplicates`, `undo` |
+| History | `get_history`, `import_history`, `forget_downloads` |
+| Diagnostics | `get_status`, `list_events` |
+
+`download` takes an `items` array of Apple Music URLs or objects with `type`
+(`song`, `album` or `playlist`) and a string catalog `id`. It returns download
+IDs in the same order. Use `list_inbox` for current item IDs and `get_inbox_item`
+for candidate IDs and track differences. Refresh the item ID when files change.
+The web UI's undo window applies to scheduled inbox actions. Undoing one member
+of an archive batch undoes the whole batch.
+
+`import_history` takes a base64-encoded SQLite export in `database_base64`.
+The entire JSON request must fit in 4 MiB. Use the web UI for larger files.
+Diagnostics summarize errors and omit raw worker logs.
+
+Use `limit` and `offset` to page through downloads, inbox items and catalog results.
+Search pages each result type separately, and artist pages each section.
+Playlist pages cover the first 300 tracks at most. Check `fetched_count` and
+`may_be_truncated` before treating a playlist as complete.
+
+1. Generate a token with `openssl rand -hex 32` and put it in the server's
+   `.env` as `NEEDLEDROP_MCP_TOKEN`. Keep it out of proxy labels and URLs.
+2. For Traefik, copy the commented MCP labels from `compose.override.example.yaml`
+   into your override and uncomment them. Use the UI's hostname and HTTPS
+   entrypoint. If the entrypoint sets TLS, omit the `tls=true` label so the
+   router inherits that policy. Otherwise match the UI router's TLS settings,
+   including any `tls.options` and `tls.certresolver`. Give the MCP router
+   higher priority than the UI router and pass `Authorization` through to
+   Needledrop. Only the exact path `/mcp` should skip forward auth. Keep it
+   on the UI and REST API.
+3. Recreate the service with `docker compose up -d`. A POST to `/mcp` without
+   credentials should return `401` with `WWW-Authenticate: Bearer`. A redirect
+   to the login page means forward auth is still handling that route.
+4. Configure your MCP client to send `Authorization: Bearer <token>` on every
+   request. Use the URL without a trailing slash. For Codex, set the same
+   environment variable in the client process and add this to its config.
+
+```toml
+[mcp_servers.needledrop]
+url = "https://needledrop.example.org/mcp"
+bearer_token_env_var = "NEEDLEDROP_MCP_TOKEN"
+```
+
+This setup is for clients that can supply a bearer token directly. Browser
+origins are rejected. To rotate or revoke access, replace or remove the token
+and recreate the service. The UI and REST API still need their own protection.
 
 ## How a download works
 
