@@ -53,10 +53,10 @@ class Downloads:
         self._wake.set()
         return job_id
 
-    def retry(self, job_id: str, force: bool = False) -> None:
+    def retry(self, job_id: str, force: bool = False) -> bool:
         job = self._get(job_id)
-        if job["status"] in ACTIVE:
-            return
+        if job["status"] not in ("failed", "partial", "cancelled", "skipped"):
+            return False
         meta = json.loads(job["output"] or "{}")
         options = meta.setdefault("options", {})
         options["force"] = force or options.get("force", False)
@@ -66,6 +66,7 @@ class Downloads:
                f"{'Re-downloading' if force else 'Retrying'}: "
                f"{_label(job['title'], job['subtitle'])}", ref=job_id)
         self._wake.set()
+        return True
 
     async def cancel(self, job_id: str) -> None:
         job = self._get(job_id)
@@ -77,16 +78,25 @@ class Downloads:
             self._cancel_requested = job_id
             self.process.send_signal(signal.SIGINT)
 
-    async def release(self, job_id: str) -> None:
+    async def release(self, job_id: str) -> int | None:
         """Send whatever a stopped job has into the inbox."""
         job = self._get(job_id)
         if job["status"] not in ("failed", "partial", "cancelled"):
-            return
-        moved = await asyncio.to_thread(self._move_to_inbox, job)
+            return None
+        db.update("jobs", "id", job_id, status="finishing")
+        moved = None
+        try:
+            if not await asyncio.to_thread(_audio_files, self.job_dir(job_id)):
+                return None
+            moved = await asyncio.to_thread(self._move_to_inbox, job)
+        finally:
+            if moved is None:
+                db.update("jobs", "id", job_id, status=job["status"])
         db.update("jobs", "id", job_id, status="done", updated=time.time(), error=None)
         db.log("info", "download",
                f"Sent {moved} file(s) to the inbox anyway: "
                f"{_label(job['title'], job['subtitle'])}", ref=job_id)
+        return moved
 
     async def discard(self, job_id: str) -> None:
         job = self._get(job_id)

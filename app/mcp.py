@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from mcp.server import MCPServer
@@ -172,6 +173,7 @@ def _fields(row, *keys):
 def _failure(message: str) -> str:
     """Classify worker failures without returning arbitrary stderr or credentials."""
     for pattern, reason in (
+        ("candidate .* not found", "The selected match is no longer available"),
         ("401|403|unauthori[sz]ed|forbidden|subscription", "Account or authorization error"),
         ("timeout|timed out", "Request timed out"),
         ("connection|unreachable|resolve host", "Connection failed"),
@@ -196,6 +198,17 @@ class CatalogItem(BaseModel):
 
 async def _resolve(item: str | CatalogItem) -> operations.JobItem:
     if isinstance(item, str):
+        item = item.strip()
+        try:
+            url = urlsplit(item if "://" in item else "https://" + item)
+        except ValueError:
+            raise ToolError("Invalid Apple Music URL.") from None
+        if url.scheme not in ("http", "https") or url.netloc.lower() not in (
+            "music.apple.com", "geo.music.apple.com",
+        ):
+            raise ToolError("Expected an Apple Music URL.")
+        item = url._replace(scheme="https", netloc="music.apple.com",
+                            path=url.path.rstrip("/"), fragment="").geturl()
         match = URL_RE.fullmatch(item.removeprefix("https://"))
         if not match or match["type"] not in ("song", "album", "playlist"):
             raise ToolError("Use a music.apple.com song, album or playlist URL.")
@@ -226,10 +239,13 @@ async def download(
     Set force to include previously downloaded tracks. Returns download IDs in request order.
     """
     # Resolve the entire batch before queueing anything.
-    request = operations.JobRequest(
-        items=[await _resolve(item) for item in items],
-        playlist_albums=playlist_albums, force=force,
-    )
+    resolved = []
+    for index, item in enumerate(items, 1):
+        try:
+            resolved.append(await _resolve(item))
+        except ToolError as exc:
+            raise ToolError(f"Item {index}: {exc}") from None
+    request = operations.JobRequest(items=resolved, playlist_albums=playlist_albums, force=force)
     result = await _run(operations.create_jobs, request)
     return {"download_ids": result["created"]}
 
@@ -282,14 +298,15 @@ async def _change_download(download_id: str, operation, *args):
         allowed = status not in ACTIVE
     if not allowed:
         raise ToolError(f"Action not available for a {status} download.")
-    await _run(operation, download_id, *args)
+    result = await _run(operation, download_id, *args)
     row = db.query_one("SELECT status FROM jobs WHERE id = ?", (download_id,))
-    return {"download_id": download_id, "status": row["status"] if row else "discarded"}
+    return {"download_id": download_id, "status": row["status"] if row else "discarded",
+            **_fields(result, "files_moved")}
 
 
 @server.tool(annotations=write)
 async def retry_download(download_id: str, force: bool = False) -> dict[str, Any]:
-    """Queue a stopped download again. Force includes tracks already in history."""
+    """Retry failed, partial, cancelled or skipped downloads. Force includes tracks already in history."""
     return await _change_download(download_id, operations.retry_job, operations.JobAction(force=force))
 
 
@@ -313,7 +330,9 @@ async def discard_download(download_id: str) -> dict[str, Any]:
 
 @server.tool(annotations=destructive)
 async def clear_finished_downloads() -> dict[str, Any]:
-    """Remove done, skipped and cancelled entries from the queue. Leaves library files intact."""
+    """Remove done, skipped and cancelled entries. Staged files and history remain.
+    Release or discard cancelled downloads with staged tracks first.
+    """
     return await _run(operations.clear_jobs)
 
 
@@ -334,6 +353,8 @@ def _item(item_id: str) -> dict:
 
 
 def _tasks(row: dict) -> list:
+    if row["status"] == "waiting":
+        return []
     return (json.loads(row["report"] or "null") or {}).get("tasks") or []
 
 
@@ -344,7 +365,7 @@ def _item_summary(row: dict) -> dict:
     result["download_id"] = row["job_id"]
     if row["status"] == "error":
         result["failure"] = _failure(row["error"] or "")
-    if row["status"] == "pending":
+    if row["status"] == "pending" and row["pending"]:
         result["pending"] = _fields(json.loads(row["pending"]), "mode", "candidate", "duplicate_action")
     return result
 
@@ -376,13 +397,15 @@ async def get_inbox_item(item_id: str, candidate_id: str | None = None) -> dict[
     result["tasks"] = []
     for task in _tasks(row):
         detail = _fields(task, "kind", "current", "recommendation", "decision", "items")
+        if task.get("error"):
+            detail["failure"] = _failure(task["error"])
         detail["duplicates"] = [_fields(d, "id", "summary") for d in task.get("duplicates", [])]
         detail["candidates"] = []
         for candidate in task.get("candidates", []):
             if candidate_id is not None and candidate["id"] != candidate_id:
                 continue
             match = _fields(candidate, "id", "kind", "artist", "title", "album", "year", "similarity",
-                            "penalties", "track_count", "matched", "extra_items", "extra_tracks",
+                            "penalties", "track_count", "matched", "extra_items", "missing_tracks",
                             "country", "media", "label", "data_source", "disambig")
             if candidate_id is not None:
                 match.update(_fields(candidate, "tracks", "extra_items_list", "missing_tracks_list"))
@@ -393,11 +416,6 @@ async def get_inbox_item(item_id: str, candidate_id: str | None = None) -> dict[
 
 async def _inbox_action(item_id: str, action: str, **options):
     row = _item(item_id)
-    if action == "apply" and not any(
-        candidate["id"] == options["candidate"]
-        for task in _tasks(row) for candidate in task["candidates"]
-    ):
-        raise ToolError("Match not found. Check get_inbox_item for the current candidates.")
     body = operations.InboxAction(path=row["path"], action=action, **options)
     return await _run(operations.inbox_action, body)
 
@@ -516,6 +534,9 @@ async def list_events(
         message = row["message"]
         if row["level"] == "error" or message.startswith("Apply did not import"):
             message = _failure(message)
+        elif message.startswith("Archived: "):
+            # Older releases included the absolute destination in the message.
+            message = message.partition(" → /")[0]
         event["message"] = message[:500]
         if row["kind"] == "download":
             event["download_id"] = row["ref"]

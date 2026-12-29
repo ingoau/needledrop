@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -22,6 +23,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
             "NEEDLEDROP_MCP_TOKEN": TOKEN, "NEEDLEDROP_DATA": root, "MUSIC_DIR": root,
             "DOWNLOADING_DIR": os.path.join(root, "staging"), "INBOX_DIR": os.path.join(root, "inbox"),
+            "ARCHIVE_DIR": os.path.join(root, "private-archive"),
         }):
             from app import db, main
 
@@ -68,10 +70,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             "INSERT INTO jobs (id, created, updated, kind, apple_id, url, status, output, error) "
             "VALUES ('1', 1, 2, 'song', '1', 'private', 'failed', '{\"tail\":[\"private\"]}', 'private')"
         )
-        report = {"stderr": "private", "tasks": [{"paths": ["private"], "duplicates": [
+        report = {"stderr": "private", "tasks": [{"paths": ["private"],
+            "error": "candidate private not found", "duplicates": [
             {"id": 1, "summary": "Example", "path": "private"},
         ], "candidates": [
-            {"id": "example-id", "title": "Example", "similarity": 0.9, "tracks": [{"title": "Title"}]},
+            {"id": "example-id", "title": "Example", "similarity": 0.9, "missing_tracks": 1,
+             "tracks": [{"title": "Title"}], "missing_tracks_list": [{"title": "Missing"}]},
         ]}]}
         db.execute(
             "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status, report, error, pending) "
@@ -153,7 +157,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         await self.check_history(call, client)
 
     async def check_downloads(self, call, client, catalog, http):
-        from app import db
+        from app import db, operations
 
         self.assertIn("failure", await call("get_download", download_id="1"))
         song = {"type": "song", "id": "11", "url": "https://music.apple.com/au/song/example/11"}
@@ -166,10 +170,13 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         ):
             invalid = await client.call_tool("download", {"items": [song["url"], "invalid"]})
             self.assertTrue(invalid.is_error)
+            self.assertIn("Item 2", invalid.content[0].text)
             self.assertEqual(len((await call("list_downloads"))["downloads"]), 1)
             result = await call("download", items=[
-                song["url"], {"type": "album", "id": "22"}, {"type": "playlist", "id": "pl.33"},
+                " http://geo.music.apple.com/au/album/example/22/?i=11#song ",
+                {"type": "album", "id": "22"}, {"type": "playlist", "id": "pl.33"},
             ], playlist_albums=False)
+            catalog.song.assert_awaited_with("11")
         first, second, third = result["download_ids"]
         web = (await http.get("/api/jobs")).json()["jobs"]
         self.assertFalse(next(j for j in web if j["id"] == third)["options"]["playlist_albums"])
@@ -178,7 +185,18 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("cancel_download", download_id=first))["status"], "cancelled")
         self.assertEqual((await call("retry_download", download_id=first, force=True))["status"], "queued")
         await call("cancel_download", download_id=first)
-        self.assertEqual((await call("release_download", download_id=first))["status"], "done")
+        self.assertTrue((await client.call_tool("release_download", {"download_id": first})).is_error)
+        self.assertEqual((await call("get_download", download_id=first))["status"], "cancelled")
+        staged = operations.downloads.job_dir(first) / "Example"
+        staged.mkdir(parents=True)
+        (staged / "placeholder.flac").touch()
+        released = await call("release_download", download_id=first)
+        self.assertEqual(released["files_moved"], 1)
+        self.assertEqual(released["status"], "done")
+        self.assertEqual((await call("list_inbox"))["items"][0]["download_id"], first)
+        db.execute("DELETE FROM inbox WHERE job_id = ?", (first,))
+        self.assertTrue((await client.call_tool("retry_download", {"download_id": first})).is_error)
+        self.assertEqual((await call("get_download", download_id=first))["status"], "done")
         await call("cancel_download", download_id=second)
         self.assertEqual((await call("discard_download", download_id=second))["status"], "discarded")
         await call("clear_finished_downloads")
@@ -192,6 +210,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         from app import db, operations
 
         details = await call("get_inbox_item", item_id=item_id, candidate_id="example-id")
+        self.assertIn("no longer available", details["tasks"][0]["failure"])
+        self.assertEqual(details["tasks"][0]["candidates"][0]["missing_tracks"], 1)
         self.assertEqual(details["tasks"][0]["candidates"][0]["tracks"][0]["title"], "Title")
         invalid = await client.call_tool("accept_match", {"item_id": item_id, "candidate_id": "unknown"})
         self.assertTrue(invalid.is_error)
@@ -222,6 +242,51 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("undo", item_id=item_id))["undone_count"], 2)
         db.execute("UPDATE inbox SET fingerprint = 'changed'")
         self.assertTrue((await client.call_tool("archive_item", {"item_id": item_id})).is_error)
+        db.execute("UPDATE inbox SET status = 'waiting', last_change = 5 WHERE path = 'private'")
+        waiting = (await call("list_inbox"))["items"][0]
+        self.assertEqual(waiting["matches"], [])
+        refused = await client.call_tool("accept_match", {
+            "item_id": waiting["item_id"], "candidate_id": "example-id",
+        })
+        self.assertTrue(refused.is_error)
+        await self.check_archive(call, client)
+
+    async def check_archive(self, call, client):
+        from app import db, operations
+
+        folder = operations.settings.inbox_dir / "Test"
+        folder.mkdir()
+        db.execute(
+            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status) "
+            "VALUES (?, 1, 10, 'hash', 'review')", (str(folder),),
+        )
+        item_id = (await call("list_inbox"))["items"][0]["item_id"]
+        await call("archive_item", item_id=item_id)
+        db.execute("UPDATE inbox SET pending_until = 1 WHERE path = ?", (str(folder),))
+        archive = operations.inbox._archive
+        started, finish = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def paused_archive(row):
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(finish.wait(timeout=10))
+            archive(row)
+
+        with patch.object(operations.inbox, "_archive", paused_archive):
+            task = asyncio.create_task(operations.inbox._run_pending())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                busy = (await call("list_inbox"))["items"][0]
+                self.assertEqual(busy["status"], "tagging")
+                self.assertTrue((await client.call_tool("undo", {"item_id": item_id})).is_error)
+            finally:
+                finish.set()
+                await task
+        self.assertFalse(folder.exists())
+        db.log("info", "inbox", "Archived: Example → /private/archive")
+        events = (await call("list_events", kind="inbox"))["events"]
+        self.assertEqual(events[0]["message"], "Archived: Example")
+        self.assertTrue(events[1]["message"].startswith("Archived: "))
 
     async def check_history(self, call, client):
         with sqlite3.connect(":memory:") as source:

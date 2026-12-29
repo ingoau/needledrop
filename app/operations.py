@@ -115,7 +115,8 @@ class JobAction(BaseModel):
 @router.post("/api/jobs/{job_id}/retry")
 async def retry_job(job_id: str, body: JobAction):
     _job_or_404(job_id)
-    downloads.retry(job_id, force=body.force)
+    if not downloads.retry(job_id, force=body.force):
+        raise HTTPException(409, "Only failed, partial, cancelled or skipped downloads can be retried")
     return {"ok": True}
 
 
@@ -129,9 +130,11 @@ async def cancel_job(job_id: str):
 @router.post("/api/jobs/{job_id}/release")
 async def release_job(job_id: str):
     _job_or_404(job_id)
-    await downloads.release(job_id)
+    moved = await downloads.release(job_id)
+    if moved is None:
+        raise HTTPException(409, "No stopped download with staged audio to release")
     inbox.poke()
-    return {"ok": True}
+    return {"ok": True, "files_moved": moved}
 
 
 @router.delete("/api/jobs/{job_id}")
@@ -242,9 +245,14 @@ async def inbox_action(body: InboxAction):
 
     result: dict[str, Any] = {"ok": True}
     if body.action == "apply":
+        if row["status"] not in ("review", "duplicate", "error"):
+            raise HTTPException(409, "Wait for matching to finish before applying a candidate")
         if not body.candidate:
             raise HTTPException(400, "candidate is required")
         report = json.loads(row["report"] or "{}")
+        if not any(c["id"] == body.candidate for task in report.get("tasks", [])
+                   for c in task.get("candidates", [])):
+            raise HTTPException(409, "Match not found. Refresh the item's candidates.")
         result["pending_until"] = inbox.schedule(body.path, {
             "mode": "apply", "candidate": body.candidate,
             "duplicate_action": body.duplicate_action,

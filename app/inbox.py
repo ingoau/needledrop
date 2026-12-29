@@ -183,12 +183,12 @@ class Inbox:
         scheduled together (a batch) are undone together."""
         if path is None:
             row = db.query_one(
-                "SELECT * FROM inbox WHERE status = 'pending' "
+                "SELECT * FROM inbox WHERE status = 'pending' AND pending IS NOT NULL "
                 "ORDER BY pending_until DESC LIMIT 1"
             )
         else:
             row = db.query_one(
-                "SELECT * FROM inbox WHERE path = ? AND status = 'pending'", (path,)
+                "SELECT * FROM inbox WHERE path = ? AND status = 'pending' AND pending IS NOT NULL", (path,)
             )
         if row is None:
             return None
@@ -223,23 +223,33 @@ class Inbox:
     async def _pending_loop(self) -> None:
         while True:
             await asyncio.sleep(0.5)
-            now = time.time()
-            for row in db.query(
-                "SELECT * FROM inbox WHERE status = 'pending' AND pending_until <= ?",
-                (now,),
-            ):
-                action = json.loads(row["pending"] or "{}")
-                db.update("inbox", "path", row["path"], pending=None, pending_until=None)
-                if action.get("mode") == "archive":
-                    await asyncio.to_thread(self._archive, row)
-                    continue
-                self.enqueue(
-                    row["path"], action.get("mode", "apply"),
-                    manual=True,
-                    candidate=action.get("candidate"),
-                    duplicate_action=action.get("duplicate_action", "skip"),
-                    task_paths=action.get("task_paths"),
-                )
+            await self._run_pending()
+
+    async def _run_pending(self) -> None:
+        for row in db.query(
+            "SELECT * FROM inbox WHERE status = 'pending' AND pending_until <= ?",
+            (time.time(),),
+        ):
+            # An earlier archive can yield long enough for another action to
+            # be undone or replaced. Claim only the action we actually read.
+            claimed = db.execute(
+                "UPDATE inbox SET status = 'tagging', pending = NULL, pending_until = NULL "
+                "WHERE path = ? AND status = 'pending' AND pending = ? AND pending_until = ?",
+                (row["path"], row["pending"], row["pending_until"]),
+            )
+            if not claimed.rowcount:
+                continue
+            action = json.loads(row["pending"])
+            if action.get("mode") == "archive":
+                await asyncio.to_thread(self._archive, row)
+                continue
+            self.enqueue(
+                row["path"], action.get("mode", "apply"),
+                manual=True,
+                candidate=action.get("candidate"),
+                duplicate_action=action.get("duplicate_action", "skip"),
+                task_paths=action.get("task_paths"),
+            )
 
     def poke(self) -> None:
         self._rescan_needed.set()
@@ -253,7 +263,7 @@ class Inbox:
         # Anything left mid-flight by a restart goes back through the buffer.
         db.execute(
             "UPDATE inbox SET status = 'waiting' "
-            "WHERE status IN ('queued', 'tagging')"
+            "WHERE status IN ('queued', 'tagging') OR (status = 'pending' AND pending IS NULL)"
         )
         while True:
             try:
@@ -494,7 +504,7 @@ class Inbox:
             return
         db.execute("DELETE FROM inbox WHERE path = ?", (row["path"],))
         _remove_empty_dirs(str(src.parent))
-        db.log("info", "inbox", f"Archived: {label} → {dest}", ref=row["path"],
+        db.log("info", "inbox", f"Archived: {label}", ref=row["path"],
                details={"archived_to": str(dest)})
 
     def _after_import(self, path: str) -> None:
