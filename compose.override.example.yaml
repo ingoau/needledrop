@@ -9,6 +9,12 @@ services:
       - traefik.enable=true
       - traefik.http.routers.needledrop.middlewares=sso@file
       - traefik.http.services.needledrop.loadbalancer.server.port=8080
+      # Optional MCP. Use the same hostname as the UI and set NEEDLEDROP_MCP_TOKEN.
+      # Only this exact path uses app-level bearer auth in place of sso@file.
+      # - traefik.http.routers.needledrop-mcp.rule=Host(`needledrop.example.org`) && Path(`/mcp`)
+      # - traefik.http.routers.needledrop-mcp.priority=100
+      # - traefik.http.routers.needledrop-mcp.service=needledrop
+      # - traefik.http.routers.needledrop-mcp.tls=true
     networks:
       - proxy
 

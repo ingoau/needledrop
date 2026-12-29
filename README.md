@@ -107,8 +107,40 @@ Supported: apple-music-to-flac's `download-history.sqlite3` and gamdl's
 | `PUID` / `PGID` | `1000` | owner of your music files |
 | `PORT` / `BIND_ADDRESS` | `8080` / `127.0.0.1` | |
 | `LOG_RETENTION_DAYS` | `30` | |
+| `NEEDLEDROP_MCP_TOKEN` | unset | enables the read-only MCP endpoint |
 
 Behind a reverse proxy, see `compose.override.example.yaml`.
+
+## MCP
+
+Needledrop serves Streamable HTTP at `/mcp` when a token is set. All clients with
+the token can read the same catalog, job queue, inbox and history. They can use
+`search_catalog`, `get_artist`, `get_album`, `get_playlist`, `list_jobs`,
+`list_inbox`, `get_history` (totals by source) and `get_status`.
+
+1. Generate a token with `openssl rand -hex 32` and put it in the server's
+   `.env` as `NEEDLEDROP_MCP_TOKEN`. Keep it out of proxy labels and URLs.
+2. For Traefik, uncomment the MCP labels in `compose.override.example.yaml`
+   in your override and substitute your UI hostname. Make sure this HTTPS
+   router takes priority over the UI router. Keep forward auth on the UI
+   and REST API. Only the exact path `/mcp` should skip the login redirect.
+   Pass the `Authorization` header through to Needledrop.
+3. Recreate the service with `docker compose up -d`. A POST to `/mcp` without
+   credentials should return `401` with `WWW-Authenticate: Bearer`. A redirect
+   to the login page means forward auth is still handling that route.
+4. Configure your MCP client to send `Authorization: Bearer <token>` on every
+   request. Use the URL without a trailing slash. For Codex, set the same
+   environment variable in the client process and add this to its config.
+
+```toml
+[mcp_servers.needledrop]
+url = "https://needledrop.example.org/mcp"
+bearer_token_env_var = "NEEDLEDROP_MCP_TOKEN"
+```
+
+This setup is for clients that can supply a bearer token directly. Browser
+origins are rejected. To rotate or revoke access, replace or remove the token
+and recreate the service. The UI and REST API still need their own protection.
 
 ## How a download works
 

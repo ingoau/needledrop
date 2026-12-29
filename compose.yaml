@@ -19,7 +19,7 @@ services:
       # beets config + library.db. A default config is written if empty.
       - ${BEETS_PATH:-./beets}:/config/beets
     ports:
-      # No auth built in: keep it on localhost or behind an auth proxy.
+      # The UI and REST API have no auth. Keep them on localhost or behind an auth proxy.
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080"
     networks:
       - default

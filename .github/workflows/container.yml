@@ -59,12 +59,14 @@ jobs:
             /opt/beets/bin/beet version | grep -q "plugins: chroma, filetote, importreplace, musicbrainz, searchfix, spotify"
             python -c "import app.main, app.rip"
           '
+          docker run --rm -v "$PWD/tests:/tests:ro" needledrop:ci python -m unittest discover -s /tests
           # The web app starts (database, default beets config, inbox) without wrapper-v2.
           docker run -d --name needledrop-ci -p 8080:8080 -e MUSIC_DIR=/tmp/music needledrop:ci
           trap 'docker logs needledrop-ci; docker rm -f needledrop-ci >/dev/null' EXIT
           for _ in $(seq 1 30); do curl -fsS -m 10 -o /dev/null http://localhost:8080/ && break; sleep 1; done || true
           curl -fsS -m 60 http://localhost:8080/api/status | jq -e '.inbox_dir == "/tmp/music/inbox"'
           curl -fsS http://localhost:8080/ | grep -qi needledrop
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://localhost:8080/mcp)" = 404
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io

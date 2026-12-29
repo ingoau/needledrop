@@ -8,7 +8,7 @@ import json
 import os
 import re
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +17,21 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import apple_ids, beets_setup, db, history
+from . import apple_ids, beets_setup, db, history, queries
 from .apple import catalog
 from .config import settings
 from .downloads import downloads
 from .inbox import inbox
 
 STATIC = Path(__file__).parent / "static"
+
+# Keep the bearer token out of the environment inherited by worker subprocesses.
+mcp_endpoint = None
+if token := os.environ.pop("NEEDLEDROP_MCP_TOKEN", "").strip():
+    from .mcp import MCPEndpoint
+
+    mcp_endpoint = MCPEndpoint(token)
+    del token
 
 
 @asynccontextmanager
@@ -33,13 +41,18 @@ async def lifespan(_: FastAPI):
         folder.mkdir(parents=True, exist_ok=True)
     beets_setup.prepare()
     db.log("info", "system", "Needledrop started")
-    tasks = [asyncio.create_task(downloads.run()), asyncio.create_task(inbox.run())]
-    yield
-    for task in tasks:
-        task.cancel()
+    async with mcp_endpoint.run() if mcp_endpoint else nullcontext():
+        tasks = [asyncio.create_task(downloads.run()), asyncio.create_task(inbox.run())]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
 
 
 app = FastAPI(title="Needledrop", lifespan=lifespan)
+if mcp_endpoint:
+    app.add_route("/mcp", mcp_endpoint)
 
 
 # ------------------------------------------------------------------ catalog
@@ -52,10 +65,6 @@ async def status() -> dict[str, Any]:
         account["ok"] = True
     except Exception as exc:
         account = {"ok": False, "error": str(exc)}
-    counts = {
-        row["status"]: row["n"]
-        for row in db.query("SELECT status, COUNT(*) AS n FROM inbox GROUP BY status")
-    }
     return {
         "account": account,
         "auto_apply": settings.auto_apply,
@@ -66,51 +75,31 @@ async def status() -> dict[str, Any]:
         "downloading": downloads.current,
         "tagging": inbox.current,
         "tag_queue": inbox.queue.qsize(),
-        "inbox_counts": counts,
+        "inbox_counts": queries.inbox_counts(),
     }
 
 
 @app.get("/api/search")
 async def search(q: str, types: str = "songs,albums,artists,playlists"):
-    q = q.strip()
-    if not q:
-        return {"results": {}}
     try:
-        if "music.apple.com" in q:
-            item = await catalog.resolve(q)
-            results = {item["type"]: [item]} if item else {}
-        else:
-            results = await catalog.search(q, types)
-        for items in results.values():
-            history.annotate(items)
-        return {"results": results}
+        return await queries.search(q, types)
     except Exception as exc:
         raise HTTPException(502, f"Apple Music search failed: {exc}")
 
 
 @app.get("/api/artist/{artist_id}")
 async def artist(artist_id: str):
-    data = await _catalog_call(catalog.artist, artist_id)
-    for section in data["sections"]:
-        history.annotate(section["items"])
-    return data
+    return await _catalog_call(queries.artist, artist_id)
 
 
 @app.get("/api/album/{album_id}")
 async def album(album_id: str):
-    data = await _catalog_call(catalog.album, album_id)
-    history.annotate(data["tracks"])
-    # Count from the tracklist: a track may be in the history under another
-    # release's album id (e.g. ripped from a single first).
-    data["album"]["history_tracks"] = sum(1 for t in data["tracks"] if t.get("in_history"))
-    return data
+    return await _catalog_call(queries.album, album_id)
 
 
 @app.get("/api/playlist/{playlist_id}")
 async def playlist(playlist_id: str):
-    data = await _catalog_call(catalog.playlist, playlist_id)
-    history.annotate(data["tracks"])
-    return data
+    return await _catalog_call(queries.playlist, playlist_id)
 
 
 async def _catalog_call(func, ident: str):
