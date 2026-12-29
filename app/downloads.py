@@ -141,7 +141,7 @@ class Downloads:
                           error=f"{type(exc).__name__}: {exc}", updated=time.time())
                 db.log("error", "download",
                        f"Job crashed: {_label(job['title'], job['subtitle'])}: {exc}",
-                       ref=job["id"])
+                       ref=job["id"], details={"failure_reason": str(exc), "title": job["title"]})
             finally:
                 self.current = None
                 self.process = None
@@ -247,6 +247,9 @@ class Downloads:
             error = (p["errors"][-1] if p["errors"]
                      else tail[-1] if tail else f"exit code {returncode}")
 
+        # Track errors in the UI include the track title. Keep the underlying
+        # reason separate so diagnostics never classify the title as an error.
+        meta["failure_reason"] = p.get("fatal") or p.get("last_error") or error
         db.update("jobs", "id", job_id, status=status, error=error,
                   done_tracks=p["done"], expected_tracks=p["total"] or job["expected_tracks"],
                   output=json.dumps(meta), updated=time.time())
@@ -277,7 +280,8 @@ class Downloads:
         else:
             db.log("error", "download",
                    f"{'Incomplete' if status == 'partial' else 'Failed'}: {label}: {error}",
-                   ref=job_id, details={"errors": p["errors"][-5:]})
+                   ref=job_id, details={"errors": p["errors"][-5:], "title": job["title"],
+                                        "failure_reason": meta["failure_reason"]})
 
     def _apply(self, event: dict[str, Any], job_id: str) -> None:
         p = self.progress
@@ -301,12 +305,11 @@ class Downloads:
             p["skipped"] += 1
             if event.get("reason") == "history":
                 p["skipped_history"] += 1
-        elif name == "track_failed":
+        elif name in ("track_failed", "url_failed"):
             p["failed"] += 1
-            p["errors"].append(f"{event.get('title')}: {event.get('error')}")
-        elif name == "url_failed":
-            p["failed"] += 1
-            p["errors"].append(event.get("error"))
+            p["last_error"] = event.get("error")
+            prefix = f"{event.get('title')}: " if name == "track_failed" else ""
+            p["errors"].append(f"{prefix}{p['last_error']}")
         elif name == "summary":
             p["summary"] = {k: event.get(k) for k in
                             ("completed", "lossy", "skipped", "unavailable", "failed")}

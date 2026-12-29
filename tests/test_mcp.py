@@ -101,7 +101,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual({t.name for t in tools}, reads | writes)
         self.assertEqual({t.name for t in tools if t.annotations.read_only_hint}, reads)
-        self.assertTrue(next(t for t in tools if t.name == "discard_download").annotations.destructive_hint)
+        self.assertTrue(all(t.input_schema.get("additionalProperties") is False for t in tools))
+        self.assertEqual({t.name for t in tools if t.annotations.destructive_hint}, {
+            "retry_download", "cancel_download", "release_download", "discard_download",
+            "clear_finished_downloads", "accept_match", "import_as_is", "retag", "archive_item",
+            "archive_duplicates", "undo", "redownload", "forget_downloads",
+        })
 
         async def call(name, **args):
             result = await client.call_tool(name, args)
@@ -116,9 +121,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0]["matches"][0]["title"], "Example")
         self.assertEqual((await call("get_history"))["tracks"], 1)
         api = AsyncMock(storefront="au")
-        with patch.object(catalog, "api", return_value=api):
+        with patch.object(catalog, "api", return_value=api) as get_api:
             self.assertTrue((await call("get_status"))["catalog_ok"])
             api._amp_request.assert_awaited_once_with("/v1/storefronts/au")
+            api._amp_request.side_effect = [Exception("expired"), {}]
+            self.assertTrue((await call("get_status"))["catalog_ok"])
+            get_api.assert_awaited_with(refresh=True)
             api._amp_request.side_effect = Exception("private")
             self.assertFalse((await call("get_status"))["catalog_ok"])
 
@@ -205,6 +213,16 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         db.log("error", "download", "private: connection failed", ref=third, details={"tail": "private"})
         events = await call("list_events", download_id=third)
         self.assertEqual(events["events"][0]["message"], "Connection failed")
+        db.log("error", "download", "Failed: No Connection — Band: decode mismatch", ref=third)
+        db.log("error", "download", "Track 1440312345: bad duration", ref=third)
+        events = await call("list_events", download_id=third, limit=2)
+        self.assertTrue(all(e["message"].startswith("Operation failed") for e in events["events"]))
+        db.update("jobs", "id", "1", error="Track 1440312345: bad duration")
+        self.assertTrue((await call("get_download", download_id="1"))["failure"].startswith("Operation failed"))
+        db.update("jobs", "id", "1", error="No Connection: permission denied",
+                  output=json.dumps({"failure_reason": "permission denied"}))
+        self.assertEqual((await call("get_download", download_id="1"))["failure"],
+                         "Filesystem permission denied")
 
     async def check_inbox(self, call, client, item_id):
         from app import db, operations
@@ -217,6 +235,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(invalid.is_error)
         result = await call("accept_match", item_id=item_id, candidate_id="example-id")
         self.assertIn("pending_until", result)
+        self.assertTrue((await client.call_tool("undo", {"id": "typo"})).is_error)
         self.assertEqual((await call("list_inbox"))["items"][0]["pending"]["mode"], "apply")
         self.assertEqual((await call("undo", item_id=item_id))["undone_count"], 1)
         await call("import_as_is", item_id=item_id)
@@ -237,6 +256,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(operations, "inbox_apple", return_value=info):
             self.assertEqual((await call("check_missing_tracks", item_id=item_id))["tracks"], 1)
             self.assertEqual((await call("redownload", item_id=item_id))["tracks"], 1)
+        with patch.object(operations, "inbox_apple", side_effect=operations.HTTPException(502, "private")):
+            failed = await client.call_tool("check_missing_tracks", {"item_id": item_id})
+            self.assertIn("Apple Music lookup failed", str(failed.content))
+            self.assertNotIn("private", str(failed))
         db.execute("UPDATE inbox SET status = 'duplicate'")
         self.assertEqual((await call("archive_duplicates"))["count"], 2)
         self.assertEqual((await call("undo", item_id=item_id))["undone_count"], 2)
@@ -257,10 +280,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         folder = operations.settings.inbox_dir / "Test"
         folder.mkdir()
         db.execute(
-            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status) "
-            "VALUES (?, 1, 10, 'hash', 'review')", (str(folder),),
+            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status, artist, album) "
+            "VALUES (?, 1, 10, 'hash', 'review', 'Band', 'No Connection')", (str(folder),),
         )
         item_id = (await call("list_inbox"))["items"][0]["item_id"]
+        db.log("error", "tagger", "beets failed on No Connection: private", ref=str(folder),
+               details={"failure_reason": "permission denied"})
         await call("archive_item", item_id=item_id)
         db.execute("UPDATE inbox SET pending_until = 1 WHERE path = ?", (str(folder),))
         archive = operations.inbox._archive
@@ -283,6 +308,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 finish.set()
                 await task
         self.assertFalse(folder.exists())
+        historic = (await call("list_events", item_id=item_id))["events"]
+        self.assertTrue(historic[0]["message"].startswith("Archived: "))
+        self.assertTrue(all(e["item_id"] == item_id for e in historic))
+        failure = next(e for e in historic if e["level"] == "error")
+        self.assertEqual(failure["album"], "No Connection")
+        self.assertEqual(failure["message"], "Filesystem permission denied")
         db.log("info", "inbox", "Archived: Example → /private/archive")
         events = (await call("list_events", kind="inbox"))["events"]
         self.assertEqual(events[0]["message"], "Archived: Example")
@@ -298,3 +329,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("import_history", database_base64=data))["added"], 1)
         self.assertEqual((await call("forget_downloads", song_ids=["99"]))["removed"], 1)
         self.assertEqual((await call("get_history"))["tracks"], 1)
+        with sqlite3.connect(":memory:") as source:
+            source.execute("CREATE TABLE unrelated (id TEXT)")
+            wrong = base64.b64encode(source.serialize()).decode()
+        source.close()
+        failed = await client.call_tool("import_history", {"database_base64": wrong})
+        self.assertTrue(failed.is_error)
+        self.assertIn("tracks or media table", str(failed.content))

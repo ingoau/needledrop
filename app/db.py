@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -118,8 +119,25 @@ def update(table: str, key: str, key_value: Any, **fields: Any) -> None:
     )
 
 
+def inbox_item_id(row: dict) -> str:
+    # A directory can disappear, reappear, or change contents between calls.
+    key = json.dumps([row["path"], row["first_seen"], row["fingerprint"]])
+    return f"{row['rowid']}-{hashlib.sha256(key.encode()).hexdigest()[:20]}"
+
+
 def log(level: str, kind: str, message: str, ref: str | None = None,
         details: Any = None) -> None:
+    # Retain the identity and labels even after an archive or import removes
+    # the inbox row. Reconstructing them later from a path risks a false match.
+    if kind in ("inbox", "tagger") and ref:
+        row = query_one(
+            "SELECT rowid, path, first_seen, fingerprint, artist, album FROM inbox WHERE path = ?",
+            (ref,),
+        )
+        if row:
+            details = {**(details or {}), "inbox_item": {
+                "item_id": inbox_item_id(row), "artist": row["artist"], "album": row["album"],
+            }}
     execute(
         "INSERT INTO events (ts, level, kind, message, ref, details) "
         "VALUES (?, ?, ?, ?, ?, ?)",

@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import json
 import logging
 import re
@@ -13,6 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,8 +25,22 @@ from .apple import URL_RE, catalog
 from .downloads import ACTIVE, downloads
 from .inbox import inbox
 
-# Version of this MCP implementation, independent of the container tag.
-server = MCPServer("Needledrop", version="1.0.0", log_level="WARNING")
+tools: list[Tool] = []
+
+
+def tool(annotations: ToolAnnotations):
+    """Reject typos before the SDK can silently substitute an action's defaults."""
+    def register(fn):
+        definition = Tool.from_function(fn, annotations=annotations)
+        model = definition.fn_metadata.arg_model
+        model.model_config["extra"] = "forbid"
+        model.model_rebuild(force=True)
+        definition.parameters["additionalProperties"] = False
+        tools.append(definition)
+        return fn
+    return register
+
+
 read_only = ToolAnnotations(read_only_hint=True)
 write = ToolAnnotations(read_only_hint=False, destructive_hint=False)
 destructive = ToolAnnotations(read_only_hint=False, destructive_hint=True)
@@ -91,7 +105,7 @@ def _tracklist(data: dict, kind: str, limit: int, offset: int) -> dict:
     }
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def search_catalog(
     query: Annotated[str, Field(min_length=1, max_length=512)],
     kind: Literal["songs", "albums", "artists", "playlists"] | None = None,
@@ -102,7 +116,7 @@ async def search_catalog(
     return {"results": {key: _page(items, limit, offset) for key, items in data["results"].items()}}
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_artist(artist_id: CatalogID, limit: Limit = 5, offset: Offset = 0) -> dict[str, Any]:
     """Get releases and top songs by Apple Music artist ID. Pagination applies to each section."""
     data = await _catalog_query(queries.artist, artist_id)
@@ -115,13 +129,13 @@ async def get_artist(artist_id: CatalogID, limit: Limit = 5, offset: Offset = 0)
     }
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_album(album_id: CatalogID, limit: Limit = 20, offset: Offset = 0) -> dict[str, Any]:
     """Get album details and a page of tracks with history flags by Apple Music album ID."""
     return _tracklist(await _catalog_query(queries.album, album_id), "album", limit, offset)
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_playlist(playlist_id: PlaylistID, limit: Limit = 20, offset: Offset = 0) -> dict[str, Any]:
     """Get playlist details and a page of tracks within the first 300 fetched from Apple Music."""
     data = await _catalog_query(queries.playlist, playlist_id)
@@ -130,13 +144,13 @@ async def get_playlist(playlist_id: PlaylistID, limit: Limit = 20, offset: Offse
     return page
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_history() -> dict[str, Any]:
     """Get download history totals, latest completion time (Unix seconds) and counts by source."""
     return history.stats()
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_status() -> dict[str, Any]:
     """Check catalog availability, worker activity and inbox counts."""
     try:
@@ -159,11 +173,18 @@ async def _run(operation, *args):
     try:
         return await operation(*args)
     except HTTPException as exc:
-        if exc.status_code < 500 and operation is not operations.import_history_bytes:
+        logging.getLogger(__name__).warning("%s failed: HTTP %d", operation.__name__, exc.status_code)
+        if operation is operations.import_history_bytes:
+            raise ToolError("Expected a SQLite history with a tracks or media table.") from None
+        if exc.status_code < 500:
             raise ToolError(exc.detail) from None
+        if exc.status_code == 502:
+            raise ToolError("Apple Music lookup failed.") from None
     except Exception as exc:
         logging.getLogger(__name__).error("%s failed: %s", operation.__name__, type(exc).__name__)
-    raise ToolError(f"{operation.__name__} failed. Check the web UI for details.")
+    if operation is operations.import_history_bytes:
+        raise ToolError("Could not read the history database. Check its format and columns.")
+    raise ToolError("Operation failed. Check the Needledrop server logs.")
 
 
 def _fields(row, *keys):
@@ -174,7 +195,7 @@ def _failure(message: str) -> str:
     """Classify worker failures without returning arbitrary stderr or credentials."""
     for pattern, reason in (
         ("candidate .* not found", "The selected match is no longer available"),
-        ("401|403|unauthori[sz]ed|forbidden|subscription", "Account or authorization error"),
+        (r"\b(?:401|403)\b|unauthori[sz]ed|forbidden|subscription", "Account or authorization error"),
         ("timeout|timed out", "Request timed out"),
         ("connection|unreachable|resolve host", "Connection failed"),
         ("not available|unavailable|not streamable", "Content unavailable"),
@@ -230,7 +251,7 @@ async def _resolve(item: str | CatalogItem) -> operations.JobItem:
     return operations.JobItem.model_validate(data)
 
 
-@server.tool(annotations=write)
+@tool(write)
 async def download(
     items: Annotated[list[str | CatalogItem], Field(min_length=1)],
     playlist_albums: bool = True, force: bool = False,
@@ -256,7 +277,7 @@ _DOWNLOAD_FIELDS = (
 )
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def list_downloads(limit: Limit = 20, offset: Offset = 0) -> dict[str, Any]:
     """List downloads newest first. Times are Unix seconds. Use get_download for details."""
     return {"downloads": db.query(
@@ -272,7 +293,7 @@ def _download(download_id: str) -> dict:
     return row
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_download(download_id: str) -> dict[str, Any]:
     """Inspect a download's state, track counts, progress and failure category."""
     row = _download(download_id)
@@ -280,7 +301,7 @@ async def get_download(download_id: str) -> dict[str, Any]:
     result = _fields(row, *_DOWNLOAD_FIELDS)
     result.update(_fields(meta, "returncode", "summary", "lossy", "unavailable"))
     if row["status"] in ("failed", "partial"):
-        result["failure"] = _failure(row["error"] or "")
+        result["failure"] = _failure(meta.get("failure_reason") or row["error"] or "")
     if downloads.current == download_id:
         result["progress"] = _fields(
             downloads.progress, "current", "total", "done", "skipped", "failed", "albums",
@@ -304,31 +325,35 @@ async def _change_download(download_id: str, operation, *args):
             **_fields(result, "files_moved")}
 
 
-@server.tool(annotations=write)
+@tool(destructive)
 async def retry_download(download_id: str, force: bool = False) -> dict[str, Any]:
-    """Retry failed, partial, cancelled or skipped downloads. Force includes tracks already in history."""
+    """Retry failed, partial, cancelled or skipped downloads. Force includes tracks in history.
+    Retrying an album replacement can overwrite existing inbox files.
+    """
     return await _change_download(download_id, operations.retry_job, operations.JobAction(force=force))
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def cancel_download(download_id: str) -> dict[str, Any]:
     """Cancel a queued or running download. A running download may take time to stop."""
     return await _change_download(download_id, operations.cancel_job)
 
 
-@server.tool(annotations=write)
+@tool(destructive)
 async def release_download(download_id: str) -> dict[str, Any]:
-    """Send a stopped download's available files to the inbox, even if incomplete."""
+    """Move available files from a stopped download to the inbox, even if incomplete.
+    Releasing an album replacement can overwrite existing inbox files.
+    """
     return await _change_download(download_id, operations.release_job)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def discard_download(download_id: str) -> dict[str, Any]:
     """Delete a stopped download, its staged files and, unless done, associated history."""
     return await _change_download(download_id, operations.delete_job)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def clear_finished_downloads() -> dict[str, Any]:
     """Remove done, skipped and cancelled entries. Staged files and history remain.
     Release or discard cancelled downloads with staged tracks first.
@@ -339,15 +364,9 @@ async def clear_finished_downloads() -> dict[str, Any]:
 # ------------------------------------------------------------------ inbox
 
 
-def _item_id(row: dict) -> str:
-    # A directory can disappear, reappear, or change contents between calls.
-    key = json.dumps([row["path"], row["first_seen"], row["fingerprint"]])
-    return f"{row['rowid']}-{hashlib.sha256(key.encode()).hexdigest()[:20]}"
-
-
 def _item(item_id: str) -> dict:
     row = db.query_one("SELECT rowid, * FROM inbox WHERE rowid = ?", (item_id.partition("-")[0],))
-    if not row or row["status"] == "applied" or _item_id(row) != item_id:
+    if not row or row["status"] == "applied" or db.inbox_item_id(row) != item_id:
         raise ToolError("Inbox item changed or no longer exists. Refresh list_inbox.")
     return row
 
@@ -361,7 +380,7 @@ def _tasks(row: dict) -> list:
 def _item_summary(row: dict) -> dict:
     result = _fields(row, "artist", "album", "track_count", "status", "last_change",
                      "singleton", "lossy_count", "pending_until")
-    result["item_id"] = _item_id(row)
+    result["item_id"] = db.inbox_item_id(row)
     result["download_id"] = row["job_id"]
     if row["status"] == "error":
         result["failure"] = _failure(row["error"] or "")
@@ -370,7 +389,7 @@ def _item_summary(row: dict) -> dict:
     return result
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def list_inbox(limit: Limit = 20, offset: Offset = 0) -> dict[str, Any]:
     """List outstanding items and top matches. Use item_id for actions. Times are Unix seconds."""
     rows = db.query(
@@ -389,7 +408,7 @@ async def list_inbox(limit: Limit = 20, offset: Offset = 0) -> dict[str, Any]:
     return {"items": items}
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def get_inbox_item(item_id: str, candidate_id: str | None = None) -> dict[str, Any]:
     """Inspect all matches, scores, penalties and duplicates. Pass a candidate ID for track diffs."""
     row = _item(item_id)
@@ -420,7 +439,7 @@ async def _inbox_action(item_id: str, action: str, **options):
     return await _run(operations.inbox_action, body)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def accept_match(
     item_id: str, candidate_id: str, duplicate_action: DuplicateAction = "skip",
 ) -> dict[str, Any]:
@@ -428,44 +447,44 @@ async def accept_match(
     return await _inbox_action(item_id, "apply", candidate=candidate_id, duplicate_action=duplicate_action)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def import_as_is(item_id: str, duplicate_action: DuplicateAction = "skip") -> dict[str, Any]:
     """Schedule import with existing tags. For duplicates, remove replaces the existing copy."""
     return await _inbox_action(item_id, "asis", duplicate_action=duplicate_action)
 
 
-@server.tool(annotations=write)
+@tool(write)
 async def search_match(item_id: str, search_id: str) -> dict[str, Any]:
     """Look up a specific MusicBrainz or Spotify ID or link for an inbox item."""
     return await _inbox_action(item_id, "search", search_id=search_id)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def retag(item_id: str) -> dict[str, Any]:
     """Repeat matching. Strong matches can be applied automatically if enabled."""
     return await _inbox_action(item_id, "retag")
 
 
-@server.tool(annotations=write)
+@tool(write)
 async def change_grouping(item_id: str, grouping: Literal["singletons", "albums"]) -> dict[str, Any]:
     """Re-evaluate an inbox item as individual tracks or albums."""
     return await _inbox_action(item_id, grouping)
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def archive_item(item_id: str) -> dict[str, Any]:
     """Schedule moving this inbox item to the archive. Undo before pending_until."""
     return await _inbox_action(item_id, "archive")
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def archive_duplicates() -> dict[str, Any]:
     """Schedule all inbox duplicates for archiving as a single undoable batch."""
     result = await _run(operations.archive_duplicates)
     return _fields(result, "count", "pending_until")
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def undo(item_id: str | None = None) -> dict[str, Any]:
     """Undo a pending action or the newest one if omitted. Undoes the whole batch for a batch item."""
     body = operations.UndoRequest(path=_item(item_id)["path"] if item_id is not None else None)
@@ -473,7 +492,7 @@ async def undo(item_id: str | None = None) -> dict[str, Any]:
     return {"ok": True, "status": result["status"], "undone_count": len(result["undone"])}
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def check_missing_tracks(item_id: str) -> dict[str, Any]:
     """Compare inbox tags to Apple Music. A null missing list means the comparison is inconclusive."""
     data = (await _run(operations.inbox_apple, _item(item_id)["path"])).copy()
@@ -484,7 +503,7 @@ async def check_missing_tracks(item_id: str) -> dict[str, Any]:
     return data
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def redownload(item_id: str, which: Literal["missing", "album"] = "missing") -> dict[str, Any]:
     """Queue missing tracks only, or replace the entire album if which is album."""
     body = operations.RedownloadRequest(path=_item(item_id)["path"], which=which)
@@ -495,7 +514,7 @@ async def redownload(item_id: str, which: Literal["missing", "album"] = "missing
 # ------------------------------------------------------------------ history and events
 
 
-@server.tool(annotations=destructive)
+@tool(destructive)
 async def forget_downloads(
     song_ids: list[CatalogID] | None = None, album_id: CatalogID | None = None,
 ) -> dict[str, Any]:
@@ -506,7 +525,7 @@ async def forget_downloads(
     return await _run(operations.history_forget, body)
 
 
-@server.tool(annotations=write)
+@tool(write)
 async def import_history(database_base64: str) -> dict[str, Any]:
     """Merge a base64-encoded SQLite history export from gamdl or apple-music-to-flac."""
     try:
@@ -518,7 +537,7 @@ async def import_history(database_base64: str) -> dict[str, Any]:
     return await _run(operations.import_history_bytes, data)
 
 
-@server.tool(annotations=read_only)
+@tool(read_only)
 async def list_events(
     kind: Literal["download", "inbox", "tagger", "system"] | None = None,
     download_id: str | None = None, item_id: str | None = None, limit: Limit = 20,
@@ -526,19 +545,27 @@ async def list_events(
     """Inspect recent activity and error categories. Filter by kind, download ID or inbox item ID."""
     if download_id is not None and item_id is not None:
         raise ToolError("Choose a download or an inbox item, not both.")
-    ref = _item(item_id)["path"] if item_id is not None else download_id
-    data = await _run(operations.events, limit, kind, ref)
     events = []
-    for row in data["events"]:
+    for row in operations.event_rows(limit, kind, download_id, item_id):
         event = _fields(row, "id", "ts", "kind", "level")
+        details = row["details"] if isinstance(row["details"], dict) else {}
+        if item := details.get("inbox_item"):
+            event.update(_fields(item, "item_id", "artist", "album"))
         message = row["message"]
         if row["level"] == "error" or message.startswith("Apply did not import"):
-            message = _failure(message)
+            # Older events combine the label and error in one string.
+            message = _failure(details.get("failure_reason") or message.rpartition(": ")[2])
         elif message.startswith("Archived: "):
             # Older releases included the absolute destination in the message.
             message = message.partition(" → /")[0]
         event["message"] = message[:500]
         if row["kind"] == "download":
             event["download_id"] = row["ref"]
+            if details.get("title"):
+                event["title"] = details["title"]
         events.append(event)
     return {"events": events}
+
+
+# Version of this MCP implementation, independent of the container tag.
+server = MCPServer("Needledrop", tools=tools, version="1.0.0", log_level="WARNING")
