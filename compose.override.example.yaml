@@ -14,6 +14,9 @@ services:
       # - traefik.http.routers.needledrop-mcp.rule=Host(`needledrop.example.org`) && Path(`/mcp`)
       # - traefik.http.routers.needledrop-mcp.priority=100
       # - traefik.http.routers.needledrop-mcp.service=needledrop
+      # Match the UI's HTTPS entrypoint and TLS policy. Omit the next line if
+      # the entrypoint sets TLS. Otherwise copy any UI tls.options and
+      # tls.certresolver labels to the MCP router too.
       # - traefik.http.routers.needledrop-mcp.tls=true
     networks:
       - proxy

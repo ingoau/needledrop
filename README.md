@@ -125,11 +125,14 @@ Playlist pages cover the first 300 tracks at most. Check `fetched_count` and
 
 1. Generate a token with `openssl rand -hex 32` and put it in the server's
    `.env` as `NEEDLEDROP_MCP_TOKEN`. Keep it out of proxy labels and URLs.
-2. For Traefik, uncomment the MCP labels in `compose.override.example.yaml`
-   in your override and substitute your UI hostname. Make sure this HTTPS
-   router takes priority over the UI router. Keep forward auth on the UI
-   and REST API. Only the exact path `/mcp` should skip the login redirect.
-   Pass the `Authorization` header through to Needledrop.
+2. For Traefik, copy the commented MCP labels from `compose.override.example.yaml`
+   into your override and uncomment them. Use the UI's hostname and HTTPS
+   entrypoint. If the entrypoint sets TLS, omit the `tls=true` label so the
+   router inherits that policy. Otherwise match the UI router's TLS settings,
+   including any `tls.options` and `tls.certresolver`. Give the MCP router
+   higher priority than the UI router and pass `Authorization` through to
+   Needledrop. Only the exact path `/mcp` should skip forward auth. Keep it
+   on the UI and REST API.
 3. Recreate the service with `docker compose up -d`. A POST to `/mcp` without
    credentials should return `401` with `WWW-Authenticate: Bearer`. A redirect
    to the login page means forward auth is still handling that route.

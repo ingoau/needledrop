@@ -20,7 +20,8 @@ from .apple import catalog
 from .downloads import downloads
 from .inbox import inbox
 
-server = MCPServer("Needledrop", log_level="WARNING")
+# Version of this MCP implementation, independent of the container tag.
+server = MCPServer("Needledrop", version="1.0.0", log_level="WARNING")
 read_only = ToolAnnotations(read_only_hint=True)
 CatalogID = Annotated[str, Field(pattern=r"^[0-9]+$", max_length=32)]
 PlaylistID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$", max_length=128)]
