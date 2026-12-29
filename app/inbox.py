@@ -323,10 +323,10 @@ class Inbox:
                 if now - row["last_change"] > APPLIED_VISIBLE_SECONDS:
                     db.execute("DELETE FROM inbox WHERE path = ?", (path,))
                 continue
-            db.execute("DELETE FROM inbox WHERE path = ?", (path,))
             db.log("info", "inbox",
                    f"Left the inbox: {_label(row['artist'], row['album'])}",
                    ref=path)
+            db.execute("DELETE FROM inbox WHERE path = ?", (path,))
 
         # Strong matches found while auto-apply was off, or before a restart.
         if settings.auto_apply:
@@ -374,7 +374,7 @@ class Inbox:
                           error=str(exc))
                 db.log("error", "tagger",
                        f"Tagger crashed on {_label(row['artist'], row['album'])}: {exc}",
-                       ref=request.path)
+                       ref=request.path, details={"failure_reason": str(exc)})
             finally:
                 self.current = None
                 self.poke()
@@ -394,7 +394,7 @@ class Inbox:
                       error=error, report=json.dumps(report),
                       analyzed_fingerprint=fingerprint)
             db.log("error", "tagger", f"beets failed on {label}: {error}",
-                   ref=request.path, details={"stderr": report.get("stderr")})
+                   ref=request.path, details={"stderr": report.get("stderr"), "failure_reason": error})
             return
 
         if imported:
@@ -471,7 +471,7 @@ class Inbox:
             db.log("warning", "tagger",
                    f"Apply did not import {label}"
                    + (f": {tasks[0].get('error')}" if tasks and tasks[0].get("error") else ""),
-                   ref=request.path)
+                   ref=request.path, details={"failure_reason": tasks[0].get("error") if tasks else None})
         else:
             sim = (
                 f"{round(best['similarity'] * 100, 1)}% {best.get('data_source')}"
@@ -500,12 +500,13 @@ class Inbox:
         except OSError as exc:
             db.update("inbox", "path", row["path"], status="error",
                       error=f"Archive failed: {exc}")
-            db.log("error", "inbox", f"Couldn't archive {label}: {exc}", ref=row["path"])
+            db.log("error", "inbox", f"Couldn't archive {label}: {exc}", ref=row["path"],
+                   details={"failure_reason": str(exc)})
             return
-        db.execute("DELETE FROM inbox WHERE path = ?", (row["path"],))
-        _remove_empty_dirs(str(src.parent))
         db.log("info", "inbox", f"Archived: {label}", ref=row["path"],
                details={"archived_to": str(dest)})
+        db.execute("DELETE FROM inbox WHERE path = ?", (row["path"],))
+        _remove_empty_dirs(str(src.parent))
 
     def _after_import(self, path: str) -> None:
         if not _has_audio(path):

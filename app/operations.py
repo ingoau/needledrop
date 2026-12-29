@@ -396,14 +396,21 @@ def _clean_id(value: str) -> str:
 
 @router.get("/api/events")
 async def events(limit: int = 200, kind: str | None = None, ref: str | None = None):
+    return {"events": event_rows(limit, kind, ref or None)}
+
+
+def event_rows(limit: int, kind: str | None, ref: str | None, item_id: str | None = None):
     sql = "SELECT * FROM events"
     clauses, params = [], []
     if kind:
         clauses.append("kind = ?")
         params.append(kind)
-    if ref:
+    if ref is not None:
         clauses.append("ref = ?")
         params.append(ref)
+    if item_id is not None:
+        clauses.append("json_extract(details, '$.inbox_item.item_id') = ?")
+        params.append(item_id)
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY id DESC LIMIT ?"
@@ -411,4 +418,4 @@ async def events(limit: int = 200, kind: str | None = None, ref: str | None = No
     rows = db.query(sql, tuple(params))
     for row in rows:
         row["details"] = json.loads(row["details"]) if row["details"] else None
-    return {"events": rows}
+    return rows
