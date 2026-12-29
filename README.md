@@ -118,6 +118,11 @@ the token can read the same catalog, job queue, inbox and history. They can use
 `search_catalog`, `get_artist`, `get_album`, `get_playlist`, `list_jobs`,
 `list_inbox`, `get_history` (totals by source) and `get_status`.
 
+Use `limit` and `offset` to page through jobs, inbox items and catalog results.
+Search pages each result type separately, and artist pages each section.
+Playlist pages cover the first 300 tracks at most. Check `fetched_count` and
+`may_be_truncated` before treating a playlist as complete.
+
 1. Generate a token with `openssl rand -hex 32` and put it in the server's
    `.env` as `NEEDLEDROP_MCP_TOKEN`. Keep it out of proxy labels and URLs.
 2. For Traefik, uncomment the MCP labels in `compose.override.example.yaml`

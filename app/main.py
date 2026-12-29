@@ -83,7 +83,7 @@ async def status() -> dict[str, Any]:
 async def search(q: str, types: str = "songs,albums,artists,playlists"):
     try:
         return await queries.search(q, types)
-    except Exception as exc:
+    except queries.CatalogError as exc:
         raise HTTPException(502, f"Apple Music search failed: {exc}")
 
 
@@ -105,7 +105,7 @@ async def playlist(playlist_id: str):
 async def _catalog_call(func, ident: str):
     try:
         return await func(ident)
-    except Exception as exc:
+    except queries.CatalogError as exc:
         raise HTTPException(502, f"Apple Music lookup failed: {exc}")
 
 

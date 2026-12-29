@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from mcp.client import ClientSession
@@ -45,7 +45,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                         ClientSession(*streams) as client,
                     ):
                         await client.initialize()
-                        await self.check_tools(client, main.catalog)
+                        await self.check_tools(client, main.catalog, http)
 
     async def check_auth(self, http):
         for method in ("GET", "POST", "DELETE"):
@@ -69,11 +69,15 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             {"title": "Example", "similarity": 0.9, "tracks": ["private"]},
         ]}]}
         db.execute(
-            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status, report) "
-            "VALUES ('private', 1, 2, 'hash', 'review', ?)", (json.dumps(report),),
+            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status, report, error, pending) "
+            "VALUES ('private', 1, 2, 'hash', 'review', ?, 'private', 'private')", (json.dumps(report),),
+        )
+        db.execute(
+            "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status) "
+            "VALUES ('completed', 1, 3, 'hash', 'applied')"
         )
 
-    async def check_tools(self, client, catalog):
+    async def check_tools(self, client, catalog, http):
         tools = (await client.list_tools()).tools
         self.assertEqual({t.name for t in tools}, {
             "search_catalog", "get_album", "get_artist", "get_playlist",
@@ -89,22 +93,43 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await call("list_jobs"))["jobs"][0]["status"], "failed")
         self.assertEqual((await call("list_jobs", offset=1))["jobs"], [])
-        self.assertEqual((await call("list_inbox"))["items"][0]["matches"][0]["title"], "Example")
+        items = (await call("list_inbox"))["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["matches"][0]["title"], "Example")
         self.assertEqual((await call("get_history"))["tracks"], 1)
-        with patch.object(catalog, "status", return_value={"subscription": "private"}):
+        api = AsyncMock(storefront="au")
+        with patch.object(catalog, "api", return_value=api):
             self.assertTrue((await call("get_status"))["catalog_ok"])
+            api._amp_request.assert_awaited_once_with("/v1/storefronts/au")
+            api._amp_request.side_effect = Exception("private")
+            self.assertFalse((await call("get_status"))["catalog_ok"])
 
-        song = {"type": "song", "id": "1"}
+        song = {"type": "song", "id": "1", "artwork": "cover"}
         with patch.object(catalog, "search", return_value={"song": [song]}):
             data = await call("search_catalog", query="Example", kind="songs")
             self.assertTrue(data["results"]["song"][0]["in_history"])
-        with patch.object(catalog, "artist", return_value={"sections": [{"items": []}]}):
-            await call("get_artist", artist_id="3")
+            self.assertNotIn("artwork", data["results"]["song"][0])
+            web = (await http.get("/api/search?q=Example")).json()
+            self.assertEqual(web["results"]["song"][0]["artwork"], "cover")
+        artist = {"artist": {}, "sections": [{"items": [song] * 7}]}
+        with patch.object(catalog, "artist", return_value=artist):
+            data = await call("get_artist", artist_id="3")
+            self.assertEqual(len(data["sections"][0]["items"]), 5)
+            web = (await http.get("/api/artist/3")).json()
+            self.assertEqual(len(web["sections"][0]["items"]), 7)
         with patch.object(catalog, "album", return_value={"album": {}, "tracks": [song]}):
             self.assertEqual((await call("get_album", album_id="2"))["album"]["history_tracks"], 1)
-        with patch.object(catalog, "playlist", return_value={"tracks": [song]}):
-            await call("get_playlist", playlist_id="pl.123")
+            web = (await http.get("/api/album/2")).json()
+            self.assertEqual(web["album"]["history_tracks"], 1)
+        with patch.object(catalog, "playlist", return_value={"playlist": {}, "tracks": [song] * 300}):
+            page = await call("get_playlist", playlist_id="pl.123", offset=299)
+            self.assertTrue(page["may_be_truncated"])
+            self.assertEqual(page["fetched_count"], 300)
+            self.assertEqual(len(page["tracks"]), 1)
+            web = (await http.get("/api/playlist/pl.123")).json()
+            self.assertTrue(web["tracks"][0]["in_history"])
         with patch.object(catalog, "album", side_effect=Exception("private")):
             result = await client.call_tool("get_album", {"album_id": "2"})
             self.assertTrue(result.is_error)
             self.assertNotIn("private", str(result))
+            self.assertEqual((await http.get("/api/album/2")).status_code, 502)

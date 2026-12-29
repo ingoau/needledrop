@@ -4,6 +4,17 @@ from . import db, history
 from .apple import catalog
 
 
+class CatalogError(Exception):
+    """An upstream catalog failure, distinct from a local history failure."""
+
+
+async def _lookup(func, *args):
+    try:
+        return await func(*args)
+    except Exception as exc:
+        raise CatalogError(str(exc)) from exc
+
+
 def inbox_counts() -> dict[str, int]:
     return {
         row["status"]: row["n"]
@@ -16,24 +27,24 @@ async def search(q: str, types: str) -> dict:
     if not q:
         return {"results": {}}
     if "music.apple.com" in q:
-        item = await catalog.resolve(q)
+        item = await _lookup(catalog.resolve, q)
         results = {item["type"]: [item]} if item else {}
     else:
-        results = await catalog.search(q, types)
+        results = await _lookup(catalog.search, q, types)
     for items in results.values():
         history.annotate(items)
     return {"results": results}
 
 
 async def artist(artist_id: str) -> dict:
-    data = await catalog.artist(artist_id)
+    data = await _lookup(catalog.artist, artist_id)
     for section in data["sections"]:
         history.annotate(section["items"])
     return data
 
 
 async def album(album_id: str) -> dict:
-    data = await catalog.album(album_id)
+    data = await _lookup(catalog.album, album_id)
     history.annotate(data["tracks"])
     # A track may be in the history under another release's album id.
     data["album"]["history_tracks"] = sum(1 for t in data["tracks"] if t.get("in_history"))
@@ -41,6 +52,6 @@ async def album(album_id: str) -> dict:
 
 
 async def playlist(playlist_id: str) -> dict:
-    data = await catalog.playlist(playlist_id)
+    data = await _lookup(catalog.playlist, playlist_id)
     history.annotate(data["tracks"])
     return data

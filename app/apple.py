@@ -67,6 +67,11 @@ class Catalog:
             "subscription": api.active_subscription,
         }
 
+    async def check_storefront(self) -> None:
+        """Check live catalog access even when the API session is cached."""
+        api = await self.api()
+        await api._amp_request(f"/v1/storefronts/{api.storefront}")
+
     async def search(self, term: str, types: str) -> dict[str, list[dict]]:
         api = await self.api()
         params = {
