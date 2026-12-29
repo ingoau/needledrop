@@ -1,8 +1,10 @@
 """Exercise the mounted Streamable HTTP endpoint without a live wrapper or workers."""
 
 import asyncio
+import base64
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -19,6 +21,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_mcp(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
             "NEEDLEDROP_MCP_TOKEN": TOKEN, "NEEDLEDROP_DATA": root, "MUSIC_DIR": root,
+            "DOWNLOADING_DIR": os.path.join(root, "staging"), "INBOX_DIR": os.path.join(root, "inbox"),
         }):
             from app import db, main
 
@@ -63,10 +66,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         db.execute("INSERT INTO history (media_id, album_id, path, source) VALUES ('1','2','private','job:1')")
         db.execute(
             "INSERT INTO jobs (id, created, updated, kind, apple_id, url, status, output, error) "
-            "VALUES ('1', 1, 2, 'song', '1', 'private', 'failed', 'private', 'private')"
+            "VALUES ('1', 1, 2, 'song', '1', 'private', 'failed', '{\"tail\":[\"private\"]}', 'private')"
         )
-        report = {"stderr": "private", "tasks": [{"candidates": [
-            {"title": "Example", "similarity": 0.9, "tracks": ["private"]},
+        report = {"stderr": "private", "tasks": [{"paths": ["private"], "duplicates": [
+            {"id": 1, "summary": "Example", "path": "private"},
+        ], "candidates": [
+            {"id": "example-id", "title": "Example", "similarity": 0.9, "tracks": [{"title": "Title"}]},
         ]}]}
         db.execute(
             "INSERT INTO inbox (path, first_seen, last_change, fingerprint, status, report, error, pending) "
@@ -79,11 +84,20 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
     async def check_tools(self, client, catalog, http):
         tools = (await client.list_tools()).tools
-        self.assertEqual({t.name for t in tools}, {
+        reads = {
             "search_catalog", "get_album", "get_artist", "get_playlist",
-            "get_status", "list_jobs", "list_inbox", "get_history",
-        })
-        self.assertTrue(all(t.annotations.read_only_hint for t in tools))
+            "get_status", "list_downloads", "get_download", "list_inbox", "get_history",
+            "check_missing_tracks", "get_inbox_item", "list_events",
+        }
+        writes = {
+            "download", "retry_download", "cancel_download", "release_download", "discard_download",
+            "clear_finished_downloads", "accept_match", "import_as_is", "search_match", "retag",
+            "change_grouping", "archive_item", "archive_duplicates", "undo", "redownload",
+            "forget_downloads", "import_history",
+        }
+        self.assertEqual({t.name for t in tools}, reads | writes)
+        self.assertEqual({t.name for t in tools if t.annotations.read_only_hint}, reads)
+        self.assertTrue(next(t for t in tools if t.name == "discard_download").annotations.destructive_hint)
 
         async def call(name, **args):
             result = await client.call_tool(name, args)
@@ -91,8 +105,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private", str(result))
             return result.structured_content
 
-        self.assertEqual((await call("list_jobs"))["jobs"][0]["status"], "failed")
-        self.assertEqual((await call("list_jobs", offset=1))["jobs"], [])
+        self.assertEqual((await call("list_downloads"))["downloads"][0]["status"], "failed")
+        self.assertEqual((await call("list_downloads", offset=1))["downloads"], [])
         items = (await call("list_inbox"))["items"]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["matches"][0]["title"], "Example")
@@ -133,3 +147,89 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.is_error)
             self.assertNotIn("private", str(result))
             self.assertEqual((await http.get("/api/album/2")).status_code, 502)
+
+        await self.check_downloads(call, client, catalog, http)
+        await self.check_inbox(call, client, items[0]["item_id"])
+        await self.check_history(call, client)
+
+    async def check_downloads(self, call, client, catalog, http):
+        from app import db
+
+        self.assertIn("failure", await call("get_download", download_id="1"))
+        song = {"type": "song", "id": "11", "url": "https://music.apple.com/au/song/example/11"}
+        album = {"type": "album", "id": "22", "url": "https://music.apple.com/au/album/example/22"}
+        playlist = {"type": "playlist", "id": "pl.33", "url": "https://music.apple.com/au/playlist/pl.33"}
+        with (
+            patch.object(catalog, "song", return_value=song),
+            patch.object(catalog, "album", return_value={"album": album, "tracks": []}),
+            patch.object(catalog, "playlist", return_value={"playlist": playlist}),
+        ):
+            invalid = await client.call_tool("download", {"items": [song["url"], "invalid"]})
+            self.assertTrue(invalid.is_error)
+            self.assertEqual(len((await call("list_downloads"))["downloads"]), 1)
+            result = await call("download", items=[
+                song["url"], {"type": "album", "id": "22"}, {"type": "playlist", "id": "pl.33"},
+            ], playlist_albums=False)
+        first, second, third = result["download_ids"]
+        web = (await http.get("/api/jobs")).json()["jobs"]
+        self.assertFalse(next(j for j in web if j["id"] == third)["options"]["playlist_albums"])
+        self.assertEqual((await call("get_download", download_id=first))["status"], "queued")
+        self.assertTrue((await client.call_tool("discard_download", {"download_id": first})).is_error)
+        self.assertEqual((await call("cancel_download", download_id=first))["status"], "cancelled")
+        self.assertEqual((await call("retry_download", download_id=first, force=True))["status"], "queued")
+        await call("cancel_download", download_id=first)
+        self.assertEqual((await call("release_download", download_id=first))["status"], "done")
+        await call("cancel_download", download_id=second)
+        self.assertEqual((await call("discard_download", download_id=second))["status"], "discarded")
+        await call("clear_finished_downloads")
+        remaining = (await call("list_downloads"))["downloads"]
+        self.assertEqual({r["id"] for r in remaining}, {third, "1"})
+        db.log("error", "download", "private: connection failed", ref=third, details={"tail": "private"})
+        events = await call("list_events", download_id=third)
+        self.assertEqual(events["events"][0]["message"], "Connection failed")
+
+    async def check_inbox(self, call, client, item_id):
+        from app import db, operations
+
+        details = await call("get_inbox_item", item_id=item_id, candidate_id="example-id")
+        self.assertEqual(details["tasks"][0]["candidates"][0]["tracks"][0]["title"], "Title")
+        invalid = await client.call_tool("accept_match", {"item_id": item_id, "candidate_id": "unknown"})
+        self.assertTrue(invalid.is_error)
+        result = await call("accept_match", item_id=item_id, candidate_id="example-id")
+        self.assertIn("pending_until", result)
+        self.assertEqual((await call("list_inbox"))["items"][0]["pending"]["mode"], "apply")
+        self.assertEqual((await call("undo", item_id=item_id))["undone_count"], 1)
+        await call("import_as_is", item_id=item_id)
+        await call("undo")
+        await call("archive_item", item_id=item_id)
+        await call("undo")
+        with patch.object(operations.inbox, "enqueue") as enqueue:
+            await call("search_match", item_id=item_id, search_id="spotify:album:abc123")
+            self.assertEqual(enqueue.call_args.kwargs["search_id"], "abc123")
+            await call("retag", item_id=item_id)
+            await call("change_grouping", item_id=item_id, grouping="singletons")
+            self.assertTrue(enqueue.call_args.kwargs["singletons"])
+        info = {
+            "album": {"id": "22", "url": "https://music.apple.com/au/album/example/22",
+                      "name": "Example", "artist": "Artist", "artwork": None},
+            "tracks": 1, "missing": [{"id": "11"}],
+        }
+        with patch.object(operations, "inbox_apple", return_value=info):
+            self.assertEqual((await call("check_missing_tracks", item_id=item_id))["tracks"], 1)
+            self.assertEqual((await call("redownload", item_id=item_id))["tracks"], 1)
+        db.execute("UPDATE inbox SET status = 'duplicate'")
+        self.assertEqual((await call("archive_duplicates"))["count"], 2)
+        self.assertEqual((await call("undo", item_id=item_id))["undone_count"], 2)
+        db.execute("UPDATE inbox SET fingerprint = 'changed'")
+        self.assertTrue((await client.call_tool("archive_item", {"item_id": item_id})).is_error)
+
+    async def check_history(self, call, client):
+        with sqlite3.connect(":memory:") as source:
+            source.execute("CREATE TABLE media (id TEXT PRIMARY KEY, path TEXT)")
+            source.execute("INSERT INTO media VALUES ('99', 'private')")
+            data = base64.b64encode(source.serialize()).decode()
+        source.close()
+        self.assertTrue((await client.call_tool("import_history", {"database_base64": "!"})).is_error)
+        self.assertEqual((await call("import_history", database_base64=data))["added"], 1)
+        self.assertEqual((await call("forget_downloads", song_ids=["99"]))["removed"], 1)
+        self.assertEqual((await call("get_history"))["tracks"], 1)

@@ -107,18 +107,37 @@ Supported: apple-music-to-flac's `download-history.sqlite3` and gamdl's
 | `PUID` / `PGID` | `1000` | owner of your music files |
 | `PORT` / `BIND_ADDRESS` | `8080` / `127.0.0.1` | |
 | `LOG_RETENTION_DAYS` | `30` | |
-| `NEEDLEDROP_MCP_TOKEN` | unset | enables the read-only MCP endpoint |
+| `NEEDLEDROP_MCP_TOKEN` | unset | enables full access through MCP |
 
 Behind a reverse proxy, see `compose.override.example.yaml`.
 
 ## MCP
 
-Needledrop serves Streamable HTTP at `/mcp` when a token is set. All clients with
-the token can read the same catalog, job queue, inbox and history. They can use
-`search_catalog`, `get_artist`, `get_album`, `get_playlist`, `list_jobs`,
-`list_inbox`, `get_history` (totals by source) and `get_status`.
+Needledrop serves Streamable HTTP at `/mcp` when a token is set. **Anyone with
+the token can use every tool**, including replacing files, discarding downloads,
+and changing library metadata and history. Only share it with trusted clients.
+If you used a token with an earlier read-only build, rotate it before upgrading.
 
-Use `limit` and `offset` to page through jobs, inbox items and catalog results.
+| Area | Tools |
+| --- | --- |
+| Catalog | `search_catalog`, `get_artist`, `get_album`, `get_playlist` |
+| Downloads | `download`, `list_downloads`, `get_download`, `retry_download`, `cancel_download`, `release_download`, `discard_download`, `clear_finished_downloads` |
+| Inbox | `list_inbox`, `get_inbox_item`, `accept_match`, `import_as_is`, `search_match`, `retag`, `change_grouping`, `check_missing_tracks`, `redownload`, `archive_item`, `archive_duplicates`, `undo` |
+| History | `get_history`, `import_history`, `forget_downloads` |
+| Diagnostics | `get_status`, `list_events` |
+
+`download` takes an `items` array of Apple Music URLs or objects with `type`
+(`song`, `album` or `playlist`) and a string catalog `id`. It returns download
+IDs in the same order. Use `list_inbox` for current item IDs and `get_inbox_item`
+for candidate IDs and track differences. Refresh the item ID when files change.
+The web UI's undo window applies to scheduled inbox actions. Undoing one member
+of an archive batch undoes the whole batch.
+
+`import_history` takes a base64-encoded SQLite export in `database_base64`.
+The entire JSON request must fit in 4 MiB. Use the web UI for larger files.
+Diagnostics summarize errors and omit raw worker logs.
+
+Use `limit` and `offset` to page through downloads, inbox items and catalog results.
 Search pages each result type separately, and artist pages each section.
 Playlist pages cover the first 300 tracks at most. Check `fetched_count` and
 `may_be_truncated` before treating a playlist as complete.
